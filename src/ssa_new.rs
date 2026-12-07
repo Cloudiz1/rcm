@@ -239,6 +239,10 @@ impl SSABuilder {
         }
     }
 
+    fn create_block(&mut self, name: String) -> BlockId {
+        return self.add_block(BasicBlock::new(name));
+    }
+
     /// adds `block` to the arena
     fn add_block(&mut self, block: BasicBlock) -> BlockId {
         let index = self.f.blocks.len();
@@ -434,12 +438,9 @@ impl SSABuilder {
                 ..
             } => {
                 self.f = Function::new(name);
+                self.f.exit = self.create_block("function_entry".to_owned());
 
-                let exit_block = BasicBlock::new("function entry".to_owned());
-                self.f.exit = self.add_block(exit_block);
-
-                let entry_block = BasicBlock::new("function entry".to_owned());
-                let entry = self.add_block(entry_block);
+                let entry = self.create_block("function entry".to_owned());
                 self.f.entry = entry;
                 self.curr = entry;
                 self.seal(entry);
@@ -489,11 +490,21 @@ impl SSABuilder {
                 self.curr = entry;
                 self.seal(entry);
 
-                let jump = self.add_block(BasicBlock::new("jump".to_string()));
-                self.conditional(condition, entry, None);
-
                 // the conditions hold no instructions, just a conditional jump as a terminating value
                 self.fill(entry);
+
+                // NOTE: im like 80% (me when i say a random nnumber) sure that i can generate the
+                // following blocks before i finish the conditions. i dont think this vialates
+                // anything in braun et al's SSA
+                self.statement(*block);
+                let true_block = self.curr;
+
+                let false_block: Option<usize> = alt.map(|block| {
+                    self.statement(*block);
+                    self.curr
+                });
+
+                self.curr = self.conditional(condition, entry, true_block, false_block);
             }
             Statement::WhileStatement { condition, block } => {
                 // TODO: this needs a lot of thought on how i want to do conditionals to optimize
@@ -505,7 +516,7 @@ impl SSABuilder {
                 methods, 
                 public 
             } => {
-                // TODO: not completely sure why this doesnt touch members
+                // NOTE: not completely sure why this doesnt touch members
                 for method in methods {
                     self.statement(*method);
                 }
@@ -551,6 +562,7 @@ impl SSABuilder {
         &mut self,
         cond: ExpressionId,
         entry: BlockId,
+        true_block: BlockId,
         false_block: Option<BlockId>,
     ) -> BlockId {
         match self.exprs[cond].clone() {
@@ -559,95 +571,59 @@ impl SSABuilder {
                 operator, 
                 rhs 
             } => {
-                // what ultimately resides in `jmp` actually depends on the type of conditional we
-                // have. A logical and operation would fit best with short circuiting to the false
-                // branch, for example
-                // however, if it already exists (in a nested conditional, for example), we'll just
-                // use that name instead
-                let falseb = false_block.unwrap_or_else(|| {
-                    let name = match operator {
-                        Token::DoubleAmpersand => "false branch".to_owned(),
-                        _ => "true branch".to_owned()
-                    };
+                // always create a merge block. this will get optimized out when we reduce jumps
+                // however this is the only way (i can think of) to support arbitrary nesting
+                let mergeb = self.create_block("merge".to_owned());
 
-                    self.add_block(BasicBlock::new(name))
-                });
+                // TODO: if not false, immediately merge
 
-                /*
-                 * if (a || b) && (a || c)
-                 * lhs:
-                 *  if a, JE rhs
-                 *  if b, JE rhs
-                 *  JE false
-                 *
-                 * rhs:
-                 *  if a, JE true
-                 *  if c, JE true
-                 *  JE false
-                 *
-                 * true:
-                 * false:
-                 *  JE merge
-                 *
-                 * merge:
-                 *
-                 * if (a && b) || (a && c)
-                 * lhs:
-                 *  if !a, JE rhs
-                 *  if !b, JE rhs
-                 *  JE true
-                 *
-                 * rhs:
-                 *  if !a, JE false
-                 *  if !c, JE false
-                 *   JE true
-                 *
-                 * true:
-                 * false:
-                 *  JE merge
-                 *
-                 * merge:
-                 *
-                 * if a && b
-                 * if !a, JE false
-                 * if !b, JE false
-                 *
-                 * true:
-                 *  JE merge
-                 * 
-                 * false:
-                 * merge:
-                 *
-                 * if a || b 
-                 * if a, JE true
-                 * if b, JE true
-                 * false:
-                 *  JE merge
-                 *
-                 * true:
-                 * merge:
-                 */
+                let out = match operator {
+                    Token::DoubleAmpersand => {
+                        // NOTE: perhaps you'll need this intermediary? i cant reason through this
+                        // rn but i think its fine?
 
-                match operator {
-                    Token::DoublePipe => {
-                        // intermediate blocks are required for nested binary conditionals
-                        let im = self.add_block(BasicBlock::new("intermediate".to_owned()));
-                        self.cfg_edge(im, falseb);
+                        // let lhsb: BlockId = self.create_block("left condition".to_owned());
+                        // self.cfg_edge(entry, lhsb);
 
-                        let lhsb = self.add_block(BasicBlock::new("lhs condition".to_owned()));
-                        let rhsb = self.add_block(BasicBlock::new("rhs condition".to_owned()));
+                        let rhsb: BlockId = self.create_block("[LAND] right condition".to_owned());
 
-                        // if lhs is false, jump to rhs. if rhs if false, jump to false
-                        let lhs = self.conditional(lhs, lhsb, Some(rhsb));
-                        let rhs = self.conditional(rhs, rhsb, Some(im));
+                        // if lhs is true, check right side, if lhs is false, immediately jump to false
+                        // similar logic for rhs.
+                        let lmerge = self.conditional(lhs, entry, rhsb, false_block);
+                        let rmerge = self.conditional(rhs, rhsb, true_block, false_block);
+
+                        self.cfg_edge(lmerge, mergeb);
+                        self.cfg_edge(rmerge, mergeb);
+                        mergeb
                     }
-                    Token::DoubleAmpersand => todo!(),
-                    _ => unreachable!()
-                }
+                    Token::DoublePipe => {
+                        let rhsb: BlockId = self.create_block("[LOR] right condition".to_owned());
 
-                0
+                        // if lhs is true, immediately jump to true
+                        // else check rhs
+                        let lmerge = self.conditional(lhs, entry, true_block, Some(rhsb));
+                        let rmerge = self.conditional(rhs, rhsb, true_block, false_block);
+
+                        self.cfg_edge(lmerge, mergeb);
+                        self.cfg_edge(rmerge, mergeb);
+                        mergeb
+                    }
+                    Token::LeftCaret
+                    | Token::RightCaret
+                    | Token::LeftCaretEqual
+                    | Token::RightCaretEqual
+                    | Token::EqualEqual
+                    | Token::BangEqual => { 0 }
+                    _ => panic!("unrecognized binary conditional")
+                };
+
+                self.seal(mergeb);
+                out
             }
-            _ => todo!(),
+            Expression::Unary { operator, member } => { 0 }
+            Expression::Bool(b) => { 0 }
+            Expression::Int(i) => { 0 }
+            _ => panic!("invalid conditional expression (hey hazel genius maybe check your semantic analysis)")
         }
     }
 
